@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: vtleads-azul-whatsapp
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: AUTH_STORAGE
+        value: postgres
+      - key: VT_LEADS_WEBHOOK_URL
+        value: https://backend-mu-opal-62.vercel.app/api/webhooks/azul-sdr
+      - key: DATABASE_URL
+        sync: false
+      - key: AZUL_WEBHOOK_SECRET
+        sync: false
+      - key: QR_ACCESS_TOKEN
+        sync: false

@@ -1,0 +1,344 @@
+import 'dotenv/config';
+import express from 'express';
+import pino from 'pino';
+import { Boom } from '@hapi/boom';
+import makeWASocket, {
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+} from '@whiskeysockets/baileys';
+import QRCode from 'qrcode';
+import qrcodeTerminal from 'qrcode-terminal';
+import { rm } from 'node:fs/promises';
+import path from 'node:path';
+
+import { shouldProcessWaMessage } from './azulDetector.js';
+import { CrmClient } from './crmClient.js';
+import { usePostgresAuthState } from './postgresAuthState.js';
+
+const PORT = Number(process.env.PORT || 3000);
+const VT_LEADS_WEBHOOK_URL =
+  process.env.VT_LEADS_WEBHOOK_URL || 'https://backend-mu-opal-62.vercel.app/api/webhooks/azul-sdr';
+const AZUL_WEBHOOK_SECRET = process.env.AZUL_WEBHOOK_SECRET || '';
+const AUTH_STORAGE = (
+  process.env.AUTH_STORAGE || (process.env.DATABASE_URL ? 'postgres' : 'file')
+).toLowerCase();
+const AUTH_SESSION_DIR = path.resolve(process.env.AUTH_SESSION_DIR || './auth_session');
+const WA_SESSION_ID = process.env.WA_SESSION_ID || 'vagner-azul-listener';
+const DATABASE_URL = process.env.DATABASE_URL || '';
+const BRUNA_PHONE = process.env.BRUNA_PHONE || '';
+const QR_ACCESS_TOKEN = process.env.QR_ACCESS_TOKEN || '';
+const MAX_MESSAGE_AGE_DAYS = Number(process.env.MAX_MESSAGE_AGE_DAYS || 7);
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
+
+const crmClient = new CrmClient({
+  webhookUrl: VT_LEADS_WEBHOOK_URL,
+  webhookSecret: AZUL_WEBHOOK_SECRET,
+});
+
+const state = {
+  connectionState: 'starting',
+  qrDataUrl: null,
+  lastQrAt: null,
+  user: null,
+  lastError: null,
+  startedAt: new Date(),
+  stats: {
+    receivedCandidates: 0,
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    errors: 0,
+  },
+  recentEvents: [],
+};
+
+function pushRecentEvent(evt) {
+  state.recentEvents.unshift({
+    at: new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }),
+    ...evt,
+  });
+  if (state.recentEvents.length > 15) {
+    state.recentEvents.pop();
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function initAuthStore() {
+  if (AUTH_STORAGE === 'postgres') {
+    console.log(`🗄️  Usando sessão WhatsApp no PostgreSQL/Supabase (session_id=${WA_SESSION_ID})`);
+    return usePostgresAuthState({
+      connectionString: DATABASE_URL,
+      sessionId: WA_SESSION_ID,
+    });
+  }
+
+  console.log(`📁 Usando sessão WhatsApp em arquivo local (${AUTH_SESSION_DIR})`);
+  const fileAuth = await useMultiFileAuthState(AUTH_SESSION_DIR);
+  return {
+    ...fileAuth,
+    clearSession: async () => {
+      await rm(AUTH_SESSION_DIR, { recursive: true, force: true });
+    },
+    close: async () => {},
+  };
+}
+
+let activeSock = null;
+let authStore = null;
+let reconnectTimer = null;
+let isStarting = false;
+
+async function startWhatsApp() {
+  if (isStarting) return;
+  isStarting = true;
+
+  try {
+    if (!authStore) {
+      authStore = await initAuthStore();
+    }
+
+    const { version } = await fetchLatestBaileysVersion();
+    state.connectionState = 'connecting';
+
+    const sock = makeWASocket({
+      version,
+      auth: authStore.state,
+      logger,
+      printQRInTerminal: false,
+      browser: ['VTLeads Listener', 'Chrome', '120.0'],
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      getMessage: async () => ({ conversation: '' }),
+    });
+
+    activeSock = sock;
+
+    sock.ev.on('creds.update', async () => {
+      try {
+        await authStore.saveCreds();
+      } catch (err) {
+        console.error('Erro ao salvar creds do WhatsApp:', err.message);
+      }
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        state.connectionState = 'qr_required';
+        state.lastQrAt = new Date().toISOString();
+        try {
+          state.qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+        } catch (err) {
+          console.error('Erro ao gerar imagem QR:', err.message);
+        }
+
+        console.log('\n======================================================');
+        console.log(' ESCANEIE O QR CODE ABAIXO NO WHATSAPP (Dispositivos conectados)');
+        console.log(` Ou abra no navegador: http://localhost:${PORT}/qr`);
+        console.log('======================================================\n');
+        qrcodeTerminal.generate(qr, { small: true });
+      }
+
+      if (connection === 'open') {
+        state.connectionState = 'connected';
+        state.qrDataUrl = null;
+        state.lastError = null;
+        state.user = {
+          id: sock.user?.id || null,
+          name: sock.user?.name || null,
+        };
+        console.log(`✅ WhatsApp conectado (somente leitura Bruna IA SDR)! Usuário: ${sock.user?.id || 'desconhecido'}`);
+      }
+
+      if (connection === 'close') {
+        const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        state.connectionState = 'disconnected';
+        state.lastError = lastDisconnect?.error?.message || `code ${statusCode || 'unknown'}`;
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.warn('⚠️ Sessão desconectada pelo celular (loggedOut). Limpando sessão para gerar novo QR Code...');
+          state.qrDataUrl = null;
+          state.user = null;
+          try {
+            await authStore.clearSession();
+          } catch (err) {
+            console.error('Erro ao limpar sessão:', err.message);
+          }
+          authStore = null;
+        } else {
+          console.log(`↻ Conexão WhatsApp fechada (código ${statusCode || '?'}). Reconectando...`);
+        }
+
+        clearTimeout(reconnectTimer);
+        const delayMs = statusCode === 515 ? 1000 : 4000;
+        reconnectTimer = setTimeout(() => {
+          startWhatsApp().catch((err) => console.error('Falha ao reconectar:', err));
+        }, delayMs);
+      }
+    });
+
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' && type !== 'append') return;
+
+      const ownNumber = sock.user?.id || '';
+      const ownLid = sock.user?.lid || '';
+
+      for (const msg of messages) {
+        const check = shouldProcessWaMessage(msg, {
+          ownNumber,
+          ownLid,
+          brunaPhone: BRUNA_PHONE,
+          allowSelfChat: true,
+          maxMessageAgeDays: MAX_MESSAGE_AGE_DAYS,
+        });
+
+        if (!check.eligible) continue;
+
+        state.stats.receivedCandidates += 1;
+        console.log(`📩 Ficha Azul SDR detectada (${check.senderName}): enviando para VT Leads...`);
+
+        try {
+          const result = await crmClient.sendAzulMessage({
+            message: check.body,
+            senderName: check.senderName,
+            timestamp: check.timestamp,
+            messageId: check.messageId,
+          });
+
+          const action = result?.action || 'ok';
+          if (action === 'created') state.stats.created += 1;
+          else if (action === 'updated') state.stats.updated += 1;
+          else if (action === 'unchanged' || action === 'deduped_local') state.stats.unchanged += 1;
+
+          const leadName = result?.lead?.name || check.senderName;
+          const leadProject = result?.lead?.project || '-';
+          console.log(`✅ VT Leads [${action}]: ${leadName} (${leadProject})`);
+          pushRecentEvent({ action, name: leadName, project: leadProject });
+        } catch (err) {
+          state.stats.errors += 1;
+          state.lastError = err.message;
+          console.error('❌ Erro ao enviar lead para VT Leads:', err.message);
+          pushRecentEvent({ action: 'error', name: check.senderName, detail: err.message });
+        }
+      }
+    });
+  } finally {
+    isStarting = false;
+  }
+}
+
+// --- Servidor HTTP para Render /health, UptimeRobot e leitura do QR Code em /qr ---
+const app = express();
+
+app.get('/health', (_req, res) => {
+  res.json({
+    ok: true,
+    whatsapp: state.connectionState,
+    user: state.user,
+    authStorage: AUTH_STORAGE,
+    webhookUrl: VT_LEADS_WEBHOOK_URL,
+    uptimeSeconds: Math.round((Date.now() - state.startedAt.getTime()) / 1000),
+    stats: state.stats,
+  });
+});
+
+function hasValidQrAccess(req) {
+  if (!QR_ACCESS_TOKEN) return true;
+  const provided = req.query.token || req.headers['x-access-token'];
+  return provided === QR_ACCESS_TOKEN;
+}
+
+function renderStatusPage(_req, res) {
+  if (!hasValidQrAccess(_req)) {
+    return res.status(401).send('<h2>Acesso protegido. Informe ?token=... na URL.</h2>');
+  }
+
+  const isWaitingQr = state.connectionState === 'qr_required' && state.qrDataUrl;
+  const statusBadge =
+    state.connectionState === 'connected'
+      ? '<span style="color:#059669;font-weight:700;">✅ Conectado (monitorando Bruna IA SDR)</span>'
+      : isWaitingQr
+        ? '<span style="color:#d97706;font-weight:700;">📱 Aguardando leitura do QR Code</span>'
+        : `<span style="color:#475569;font-weight:700;">⏳ ${escapeHtml(state.connectionState)}</span>`;
+
+  const eventsHtml = state.recentEvents.length
+    ? state.recentEvents
+        .map(
+          (e) =>
+            `<li><code>${escapeHtml(e.at)}</code> — <strong>${escapeHtml(e.action)}</strong>: ${escapeHtml(
+              e.name || ''
+            )} ${e.project ? `(${escapeHtml(e.project)})` : ''} ${
+              e.detail ? `<span style="color:#dc2626">${escapeHtml(e.detail)}</span>` : ''
+            }</li>`
+        )
+        .join('')
+    : '<li style="color:#64748b">Nenhum lead capturado desde a última inicialização.</li>';
+
+  const autoRefresh = state.connectionState !== 'connected' ? '<meta http-equiv="refresh" content="5">' : '';
+
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.send(`<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  ${autoRefresh}
+  <title>VT Leads — Conector WhatsApp Azul SDR</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
+    .card { max-width: 560px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
+    .qr { display: block; margin: 20px auto; border: 8px solid #f1f5f9; border-radius: 12px; }
+    ul { padding-left: 18px; font-size: 13px; line-height: 1.6; }
+    .meta { font-size: 13px; color: #475569; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 style="margin-top:0;font-size:20px;">🤖 VT Leads — Conector Azul SDR</h1>
+    <p>Status: ${statusBadge}</p>
+    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong><br/>
+    Destino CRM: <code>${escapeHtml(VT_LEADS_WEBHOOK_URL)}</code><br/>
+    Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
+    ${
+      isWaitingQr
+        ? `<p style="text-align:center;font-weight:600;">Abra o WhatsApp no iPhone → Configurações → Dispositivos conectados → Conectar dispositivo:</p><img class="qr" src="${state.qrDataUrl}" alt="QR Code WhatsApp" />`
+        : ''
+    }
+    ${state.lastError ? `<p style="color:#dc2626;font-size:13px;">Último aviso: ${escapeHtml(state.lastError)}</p>` : ''}
+    <h2 style="font-size:15px;margin-top:24px;">Últimos eventos</h2>
+    <ul>${eventsHtml}</ul>
+  </div>
+</body>
+</html>`);
+}
+
+app.get('/', renderStatusPage);
+app.get('/qr', renderStatusPage);
+
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(`🌐 Servidor HTTP rodando na porta ${PORT} (/health e /qr)`);
+  startWhatsApp().catch((err) => {
+    console.error('❌ Erro fatal ao iniciar WhatsApp listener:', err);
+    state.lastError = err.message;
+  });
+});
+
+process.on('SIGINT', async () => {
+  clearTimeout(reconnectTimer);
+  try {
+    activeSock?.end?.();
+    await authStore?.close?.();
+  } finally {
+    process.exit(0);
+  }
+});

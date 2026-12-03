@@ -134,15 +134,19 @@ export async function usePostgresAuthState({
             const client = await pool.connect();
             try {
               await client.query('BEGIN');
-              for (const [keyId, serialized] of toUpsert) {
+              if (toUpsert.length > 0) {
+                const uniqueMap = new Map(toUpsert);
+                const keyIds = Array.from(uniqueMap.keys());
+                const payloads = Array.from(uniqueMap.values());
                 await client.query(
                   `
                   INSERT INTO whatsapp_auth_state (session_id, key_id, data, updated_at)
-                  VALUES ($1, $2, $3, NOW())
+                  SELECT $1, k, d, NOW()
+                  FROM UNNEST($2::text[], $3::text[]) AS t(k, d)
                   ON CONFLICT (session_id, key_id)
                   DO UPDATE SET data = EXCLUDED.data, updated_at = NOW();
                   `,
-                  [sessionId, keyId, serialized]
+                  [sessionId, keyIds, payloads]
                 );
               }
               if (toDelete.length > 0) {
@@ -154,6 +158,7 @@ export async function usePostgresAuthState({
               await client.query('COMMIT');
             } catch (err) {
               await client.query('ROLLBACK');
+              console.error('Erro ao salvar keys no Postgres:', err.message);
               throw err;
             } finally {
               client.release();

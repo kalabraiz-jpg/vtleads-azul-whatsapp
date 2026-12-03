@@ -12,7 +12,7 @@ import qrcodeTerminal from 'qrcode-terminal';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 
-import { describeMessageShape, shouldProcessWaMessage } from './azulDetector.js';
+import { describeMessageShape, extractMessageText, isAzulLeadCandidate, shouldProcessWaMessage } from './azulDetector.js';
 import { CrmClient } from './crmClient.js';
 import { usePostgresAuthState } from './postgresAuthState.js';
 
@@ -123,8 +123,8 @@ async function handleIncomingMessage(msg, upsertType) {
   state.lastUpsertAt = new Date().toISOString();
   state.stats.dmEvents += 1;
 
-  const ownNumber = activeSock?.user?.id || '';
-  const ownLid = activeSock?.user?.lid || '';
+  const ownNumber = activeSock?.user?.id || authStore?.state?.creds?.me?.id || '';
+  const ownLid = activeSock?.user?.lid || authStore?.state?.creds?.me?.lid || '';
 
   const check = shouldProcessWaMessage(msg, {
     ownNumber,
@@ -137,16 +137,19 @@ async function handleIncomingMessage(msg, upsertType) {
   const shape = describeMessageShape(msg);
 
   if (!check.eligible) {
-    if (check.reason !== 'from_me') {
+    const isForwardedAzulFromMe =
+      check.reason === 'from_me' && isAzulLeadCandidate(extractMessageText(msg));
+    if (check.reason !== 'from_me' || isForwardedAzulFromMe) {
+      const diagReason = isForwardedAzulFromMe ? 'from_me_nao_self_chat' : check.reason;
       console.log(
-        `[WA DM ignorada] type=${upsertType} reason=${check.reason} keys=${shape.keys.join(',') || 'none'} stub=${shape.stubType ?? '-'}`
+        `[WA DM ignorada] type=${upsertType} reason=${diagReason} keys=${shape.keys.join(',') || 'none'} stub=${shape.stubType ?? '-'}`
       );
       pushBounded(state.recentDiagnostics, {
         type: upsertType,
         fromMe: Boolean(msg.key.fromMe),
         keys: shape.keys.join(', ') || 'sem_conteudo',
         stub: shape.stubType,
-        reason: check.reason,
+        reason: diagReason,
       });
     }
     return;
@@ -265,6 +268,7 @@ async function startWhatsApp() {
         state.lastError = null;
         state.user = {
           id: sock.user?.id || null,
+          lid: sock.user?.lid || authStore?.state?.creds?.me?.lid || null,
           name: sock.user?.name || null,
         };
         console.log(`✅ WhatsApp conectado (somente leitura Bruna IA SDR)! Usuário: ${sock.user?.id || 'desconhecido'}`);

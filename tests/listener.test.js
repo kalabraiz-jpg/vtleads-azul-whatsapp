@@ -228,8 +228,15 @@ test('usePostgresAuthState persiste creds, Buffers e signal keys e limpa sessão
         return { rows };
       }
       if (normalized.startsWith('INSERT INTO WHATSAPP_AUTH_STATE')) {
-        const [sid, keyId, data] = params;
-        table.set(`${sid}::${keyId}`, data);
+        if (Array.isArray(params[1])) {
+          const [sid, keyIds, payloads] = params;
+          for (let i = 0; i < keyIds.length; i++) {
+            table.set(`${sid}::${keyIds[i]}`, payloads[i]);
+          }
+        } else {
+          const [sid, keyId, data] = params;
+          table.set(`${sid}::${keyId}`, data);
+        }
         return { rows: [] };
       }
       if (normalized.startsWith('DELETE FROM WHATSAPP_AUTH_STATE WHERE SESSION_ID = $1 AND KEY_ID = ANY')) {

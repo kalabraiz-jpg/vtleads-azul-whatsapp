@@ -33,7 +33,16 @@ export async function usePostgresAuthState({
           ? false
           : { rejectUnauthorized: false },
       max: 3,
+      idleTimeoutMillis: 20000,
+      connectionTimeoutMillis: 15000,
+      keepAlive: true,
     });
+
+  if (typeof pool.on === 'function') {
+    pool.on('error', (err) => {
+      console.error('Erro em conexão ociosa do Postgres/Supabase:', err.message);
+    });
+  }
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS whatsapp_auth_state (

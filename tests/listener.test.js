@@ -29,7 +29,7 @@ Empreendimento: Jardim das Flores
 
 Mensagem dele: Deu tudo certo`;
 
-test('extractMessageText lê conversation, extendedText e ephemeralMessage', () => {
+test('extractMessageText lê conversation, extendedText, ephemeralMessage, template FourRow e interactiveMessage', () => {
   assert.equal(extractMessageText({ message: { conversation: 'oi' } }), 'oi');
   assert.equal(
     extractMessageText({ message: { extendedTextMessage: { text: 'estendido' } } }),
@@ -40,6 +40,28 @@ test('extractMessageText lê conversation, extendedText e ephemeralMessage', () 
       message: { ephemeralMessage: { message: { extendedTextMessage: { text: 'efemera' } } } },
     }),
     'efemera'
+  );
+  assert.equal(
+    extractMessageText({
+      message: {
+        templateMessage: {
+          hydratedFourRowTemplate: {
+            hydratedContentText: 'Nome: Edson\nTelefone: +55 19 99265-3782',
+          },
+        },
+      },
+    }),
+    'Nome: Edson\nTelefone: +55 19 99265-3782'
+  );
+  assert.equal(
+    extractMessageText({
+      message: {
+        interactiveMessage: {
+          body: { text: 'Olá, Vagner! Aqui é a Bruna\nNome: Maria\nTelefone: +55 19 99111-2233' },
+        },
+      },
+    }),
+    'Olá, Vagner! Aqui é a Bruna\nNome: Maria\nTelefone: +55 19 99111-2233'
   );
 });
 
@@ -103,6 +125,23 @@ test('shouldProcessWaMessage aceita fichas da Bruna e ignora grupos, status, con
     shouldProcessWaMessage(
       {
         key: { id: 'f2', fromMe: true, remoteJid: '5519911112222@s.whatsapp.net' },
+        messageTimestamp: nowSec,
+        message: { conversation: SAMPLE_NEW_LEAD },
+      },
+      { ownNumber: '5519911112222@s.whatsapp.net' }
+    ).eligible,
+    true
+  );
+
+  assert.equal(
+    shouldProcessWaMessage(
+      {
+        key: {
+          id: 'f3',
+          fromMe: true,
+          remoteJid: '98765432100@lid',
+          remoteJidAlt: '5519911112222@s.whatsapp.net',
+        },
         messageTimestamp: nowSec,
         message: { conversation: SAMPLE_NEW_LEAD },
       },

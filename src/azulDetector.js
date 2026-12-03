@@ -1,3 +1,5 @@
+import { extractMessageContent, normalizeMessageContent } from '@whiskeysockets/baileys';
+
 /**
  * Detector passivo para identificar mensagens enviadas pela automação da Azul (Bruna IA SDR).
  * Não envia nenhuma resposta automática; apenas filtra e extrai o texto elegível.
@@ -10,28 +12,109 @@ export function stripInvisibleChars(text) {
 }
 
 export function getUnwrappedMessageContent(msg) {
-  const content = msg?.message || {};
-  if (content.ephemeralMessage?.message) return content.ephemeralMessage.message;
-  if (content.viewOnceMessage?.message) return content.viewOnceMessage.message;
-  if (content.viewOnceMessageV2?.message) return content.viewOnceMessageV2.message;
-  if (content.documentWithCaptionMessage?.message) return content.documentWithCaptionMessage.message;
-  if (content.templateMessage?.hydratedTemplate) return content.templateMessage.hydratedTemplate;
-  return content;
+  const raw = msg?.message || {};
+  const normalized = normalizeMessageContent(raw) || raw;
+  const extracted = extractMessageContent(normalized) || normalized;
+  if (extracted?.deviceSentMessage?.message) {
+    return extractMessageContent(normalizeMessageContent(extracted.deviceSentMessage.message)) || extracted.deviceSentMessage.message;
+  }
+  return extracted;
+}
+
+function joinNonEmpty(parts) {
+  return parts.map((p) => String(p || '').trim()).filter(Boolean).join('\n');
 }
 
 export function extractMessageText(msg) {
+  const raw = msg?.message;
+  if (!raw || typeof raw !== 'object') return '';
+
   const mc = getUnwrappedMessageContent(msg);
   if (!mc || typeof mc !== 'object') return '';
 
-  if (typeof mc.conversation === 'string') return mc.conversation;
-  if (typeof mc.extendedTextMessage?.text === 'string') return mc.extendedTextMessage.text;
-  if (typeof mc.hydratedContentText === 'string') return mc.hydratedContentText;
-  if (typeof mc.buttonsMessage?.contentText === 'string') return mc.buttonsMessage.contentText;
-  if (typeof mc.listMessage?.description === 'string') return mc.listMessage.description;
-  if (typeof mc.imageMessage?.caption === 'string') return mc.imageMessage.caption;
-  if (typeof mc.documentMessage?.caption === 'string') return mc.documentMessage.caption;
+  if (typeof mc.conversation === 'string' && mc.conversation.trim()) {
+    return mc.conversation;
+  }
+  if (typeof mc.extendedTextMessage?.text === 'string' && mc.extendedTextMessage.text.trim()) {
+    return mc.extendedTextMessage.text;
+  }
+  if (typeof mc.hydratedContentText === 'string' && mc.hydratedContentText.trim()) {
+    return mc.hydratedContentText;
+  }
+  if (typeof mc.buttonsMessage?.contentText === 'string' && mc.buttonsMessage.contentText.trim()) {
+    return mc.buttonsMessage.contentText;
+  }
+  if (mc.interactiveMessage) {
+    const im = mc.interactiveMessage;
+    const text = joinNonEmpty([im.header?.title, im.header?.subtitle, im.body?.text, im.footer?.text]);
+    if (text) return text;
+  }
+  if (mc.templateMessage) {
+    const tpl =
+      mc.templateMessage.hydratedFourRowTemplate ||
+      mc.templateMessage.hydratedTemplate ||
+      mc.templateMessage.fourRowTemplate;
+    if (tpl) {
+      const text = joinNonEmpty([
+        tpl.hydratedTitleText,
+        tpl.hydratedContentText,
+        tpl.content,
+        tpl.hydratedFooterText,
+      ]);
+      if (text) return text;
+    }
+  }
+  if (mc.listMessage?.description) {
+    return joinNonEmpty([mc.listMessage.title, mc.listMessage.description, mc.listMessage.footerText]);
+  }
+  if (typeof mc.imageMessage?.caption === 'string' && mc.imageMessage.caption.trim()) {
+    return mc.imageMessage.caption;
+  }
+  if (typeof mc.videoMessage?.caption === 'string' && mc.videoMessage.caption.trim()) {
+    return mc.videoMessage.caption;
+  }
+  if (typeof mc.documentMessage?.caption === 'string' && mc.documentMessage.caption.trim()) {
+    return mc.documentMessage.caption;
+  }
 
-  return '';
+  // Fallback para envelopes futuros da Meta Cloud API (ex.: highlyStructuredMessage / interactive)
+  const fallbackTexts = [];
+  const visit = (node, depth = 0) => {
+    if (!node || typeof node !== 'object' || depth > 5) return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    for (const [k, v] of Object.entries(node)) {
+      if (
+        typeof v === 'string' &&
+        v.trim() &&
+        ['text', 'body', 'contentText', 'hydratedContentText', 'conversation', 'caption', 'title'].includes(k)
+      ) {
+        fallbackTexts.push(v.trim());
+      } else if (v && typeof v === 'object' && k !== 'contextInfo') {
+        visit(v, depth + 1);
+      }
+    }
+  };
+  visit(raw);
+  return fallbackTexts.join('\n');
+}
+
+export function describeMessageShape(msg) {
+  if (!msg?.message || typeof msg.message !== 'object') {
+    return {
+      keys: [],
+      stubType: msg?.messageStubType ?? null,
+      stubParams: msg?.messageStubParameters || [],
+    };
+  }
+  const normalized = normalizeMessageContent(msg.message) || msg.message;
+  return {
+    keys: Object.keys(normalized).filter((k) => k !== 'messageContextInfo'),
+    stubType: msg?.messageStubType ?? null,
+    stubParams: msg?.messageStubParameters || [],
+  };
 }
 
 export function isAzulLeadCandidate(rawText) {
@@ -108,10 +191,9 @@ export function shouldProcessWaMessage(msg, options = {}) {
   } = options;
 
   if (msg.key.fromMe) {
-    const chatDigits = jidUserPart(chatId);
-    const isSelfChat =
-      (ownNumber && chatDigits === jidUserPart(ownNumber)) ||
-      (ownLid && chatDigits === jidUserPart(ownLid));
+    const candidateDigits = [chatId, msg?.key?.remoteJidAlt].filter(Boolean).map(jidUserPart);
+    const ownNums = [ownNumber, ownLid].filter(Boolean).map(jidUserPart);
+    const isSelfChat = candidateDigits.some((d) => d && ownNums.includes(d));
     if (!allowSelfChat || !isSelfChat) {
       return { eligible: false, reason: 'from_me' };
     }

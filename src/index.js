@@ -12,7 +12,7 @@ import qrcodeTerminal from 'qrcode-terminal';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 
-import { shouldProcessWaMessage } from './azulDetector.js';
+import { describeMessageShape, shouldProcessWaMessage } from './azulDetector.js';
 import { CrmClient } from './crmClient.js';
 import { usePostgresAuthState } from './postgresAuthState.js';
 
@@ -41,10 +41,14 @@ const state = {
   connectionState: 'starting',
   qrDataUrl: null,
   lastQrAt: null,
+  lastConnectedAt: null,
+  lastUpsertAt: null,
   user: null,
   lastError: null,
   startedAt: new Date(),
   stats: {
+    reconnects: 0,
+    dmEvents: 0,
     receivedCandidates: 0,
     created: 0,
     updated: 0,
@@ -52,16 +56,15 @@ const state = {
     errors: 0,
   },
   recentEvents: [],
+  recentDiagnostics: [],
 };
 
-function pushRecentEvent(evt) {
-  state.recentEvents.unshift({
+function pushBounded(arr, item, limit = 15) {
+  arr.unshift({
     at: new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }),
-    ...evt,
+    ...item,
   });
-  if (state.recentEvents.length > 15) {
-    state.recentEvents.pop();
-  }
+  if (arr.length > limit) arr.pop();
 }
 
 function escapeHtml(str) {
@@ -96,21 +99,125 @@ let activeSock = null;
 let authStore = null;
 let reconnectTimer = null;
 let isStarting = false;
+let cachedWaVersion = null;
+let lastStateChangeMs = Date.now();
+
+function scheduleReconnect(delayMs) {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    startWhatsApp().catch((err) => {
+      console.error('Falha ao reconectar:', err.message);
+      state.lastError = err.message;
+      scheduleReconnect(5000);
+    });
+  }, delayMs);
+}
+
+async function handleIncomingMessage(msg, upsertType) {
+  if (!msg?.key?.remoteJid) return;
+  const chatId = msg.key.remoteJid;
+  if (chatId === 'status@broadcast' || chatId.includes('broadcast') || chatId.endsWith('@g.us')) {
+    return;
+  }
+
+  state.lastUpsertAt = new Date().toISOString();
+  state.stats.dmEvents += 1;
+
+  const ownNumber = activeSock?.user?.id || '';
+  const ownLid = activeSock?.user?.lid || '';
+
+  const check = shouldProcessWaMessage(msg, {
+    ownNumber,
+    ownLid,
+    brunaPhone: BRUNA_PHONE,
+    allowSelfChat: true,
+    maxMessageAgeDays: MAX_MESSAGE_AGE_DAYS,
+  });
+
+  const shape = describeMessageShape(msg);
+
+  if (!check.eligible) {
+    if (check.reason !== 'from_me') {
+      console.log(
+        `[WA DM ignorada] type=${upsertType} reason=${check.reason} keys=${shape.keys.join(',') || 'none'} stub=${shape.stubType ?? '-'}`
+      );
+      pushBounded(state.recentDiagnostics, {
+        type: upsertType,
+        fromMe: Boolean(msg.key.fromMe),
+        keys: shape.keys.join(', ') || 'sem_conteudo',
+        stub: shape.stubType,
+        reason: check.reason,
+      });
+    }
+    return;
+  }
+
+  state.stats.receivedCandidates += 1;
+  console.log(`📩 Ficha Azul SDR detectada (${check.senderName}, type=${upsertType}, keys=${shape.keys.join(',')}): enviando para VT Leads...`);
+
+  try {
+    const result = await crmClient.sendAzulMessage({
+      message: check.body,
+      senderName: check.senderName,
+      timestamp: check.timestamp,
+      messageId: check.messageId,
+    });
+
+    const action = result?.action || 'ok';
+    if (action === 'created') state.stats.created += 1;
+    else if (action === 'updated') state.stats.updated += 1;
+    else if (action === 'unchanged' || action === 'deduped_local') state.stats.unchanged += 1;
+
+    const leadName = result?.lead?.name || check.senderName;
+    const leadProject = result?.lead?.project || '-';
+    console.log(`✅ VT Leads [${action}]: ${leadName} (${leadProject})`);
+    pushBounded(state.recentEvents, { action, name: leadName, project: leadProject });
+    pushBounded(state.recentDiagnostics, {
+      type: upsertType,
+      fromMe: Boolean(msg.key.fromMe),
+      keys: shape.keys.join(', ') || 'text',
+      stub: shape.stubType,
+      reason: `enviado:${action}`,
+    });
+  } catch (err) {
+    state.stats.errors += 1;
+    state.lastError = err.message;
+    console.error('❌ Erro ao enviar lead para VT Leads:', err.message);
+    pushBounded(state.recentEvents, { action: 'error', name: check.senderName, detail: err.message });
+  }
+}
 
 async function startWhatsApp() {
   if (isStarting) return;
   isStarting = true;
 
   try {
+    if (activeSock) {
+      try {
+        activeSock.ev.removeAllListeners();
+        activeSock.ws?.close?.();
+      } catch {}
+      activeSock = null;
+    }
+
     if (!authStore) {
       authStore = await initAuthStore();
     }
 
-    const { version } = await fetchLatestBaileysVersion();
+    if (!cachedWaVersion) {
+      try {
+        const latest = await fetchLatestBaileysVersion();
+        cachedWaVersion = latest.version;
+      } catch (err) {
+        console.warn('⚠️ Falha ao buscar versão Baileys, usando padrão:', err.message);
+      }
+    }
+
     state.connectionState = 'connecting';
+    lastStateChangeMs = Date.now();
 
     const sock = makeWASocket({
-      version,
+      ...(cachedWaVersion ? { version: cachedWaVersion } : {}),
       auth: authStore.state,
       logger,
       printQRInTerminal: false,
@@ -135,6 +242,7 @@ async function startWhatsApp() {
 
       if (qr) {
         state.connectionState = 'qr_required';
+        lastStateChangeMs = Date.now();
         state.lastQrAt = new Date().toISOString();
         try {
           state.qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
@@ -151,6 +259,8 @@ async function startWhatsApp() {
 
       if (connection === 'open') {
         state.connectionState = 'connected';
+        lastStateChangeMs = Date.now();
+        state.lastConnectedAt = new Date().toISOString();
         state.qrDataUrl = null;
         state.lastError = null;
         state.user = {
@@ -163,6 +273,8 @@ async function startWhatsApp() {
       if (connection === 'close') {
         const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
         state.connectionState = 'disconnected';
+        lastStateChangeMs = Date.now();
+        state.stats.reconnects += 1;
         state.lastError = lastDisconnect?.error?.message || `code ${statusCode || 'unknown'}`;
 
         if (statusCode === DisconnectReason.loggedOut) {
@@ -176,66 +288,48 @@ async function startWhatsApp() {
           }
           authStore = null;
         } else {
-          console.log(`↻ Conexão WhatsApp fechada (código ${statusCode || '?'}). Reconectando...`);
+          console.log(`↻ Conexão WhatsApp fechada (código ${statusCode || '?'}, motivo: ${state.lastError}). Reconectando...`);
         }
 
-        clearTimeout(reconnectTimer);
-        const delayMs = statusCode === 515 ? 1000 : 4000;
-        reconnectTimer = setTimeout(() => {
-          startWhatsApp().catch((err) => console.error('Falha ao reconectar:', err));
-        }, delayMs);
+        scheduleReconnect(statusCode === 515 ? 1000 : 4000);
       }
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
-
-      const ownNumber = sock.user?.id || '';
-      const ownLid = sock.user?.lid || '';
-
       for (const msg of messages) {
-        const check = shouldProcessWaMessage(msg, {
-          ownNumber,
-          ownLid,
-          brunaPhone: BRUNA_PHONE,
-          allowSelfChat: true,
-          maxMessageAgeDays: MAX_MESSAGE_AGE_DAYS,
-        });
+        await handleIncomingMessage(msg, type);
+      }
+    });
 
-        if (!check.eligible) continue;
-
-        state.stats.receivedCandidates += 1;
-        console.log(`📩 Ficha Azul SDR detectada (${check.senderName}): enviando para VT Leads...`);
-
-        try {
-          const result = await crmClient.sendAzulMessage({
-            message: check.body,
-            senderName: check.senderName,
-            timestamp: check.timestamp,
-            messageId: check.messageId,
-          });
-
-          const action = result?.action || 'ok';
-          if (action === 'created') state.stats.created += 1;
-          else if (action === 'updated') state.stats.updated += 1;
-          else if (action === 'unchanged' || action === 'deduped_local') state.stats.unchanged += 1;
-
-          const leadName = result?.lead?.name || check.senderName;
-          const leadProject = result?.lead?.project || '-';
-          console.log(`✅ VT Leads [${action}]: ${leadName} (${leadProject})`);
-          pushRecentEvent({ action, name: leadName, project: leadProject });
-        } catch (err) {
-          state.stats.errors += 1;
-          state.lastError = err.message;
-          console.error('❌ Erro ao enviar lead para VT Leads:', err.message);
-          pushRecentEvent({ action: 'error', name: check.senderName, detail: err.message });
+    sock.ev.on('messages.update', async (updates) => {
+      for (const item of updates) {
+        if (item?.update?.message) {
+          await handleIncomingMessage({ key: item.key, message: item.update.message }, 'update');
         }
       }
     });
+  } catch (err) {
+    console.error('❌ Erro ao iniciar conexão WhatsApp:', err.message);
+    state.connectionState = 'disconnected';
+    state.lastError = err.message;
+    scheduleReconnect(5000);
   } finally {
     isStarting = false;
   }
 }
+
+// Watchdog: garante que o conector nunca fique preso em connecting/disconnected sem timer ativo
+setInterval(() => {
+  if (
+    ['connecting', 'disconnected'].includes(state.connectionState) &&
+    Date.now() - lastStateChangeMs > 120000 &&
+    !isStarting
+  ) {
+    console.warn('⏱️ Watchdog detectou conexão parada; reiniciando socket WhatsApp...');
+    scheduleReconnect(500);
+  }
+}, 60000);
 
 // --- Servidor HTTP para Render /health, UptimeRobot e leitura do QR Code em /qr ---
 const app = express();
@@ -247,6 +341,9 @@ app.get('/health', (_req, res) => {
     user: state.user,
     authStorage: AUTH_STORAGE,
     webhookUrl: VT_LEADS_WEBHOOK_URL,
+    lastConnectedAt: state.lastConnectedAt,
+    lastUpsertAt: state.lastUpsertAt,
+    lastError: state.lastError,
     uptimeSeconds: Math.round((Date.now() - state.startedAt.getTime()) / 1000),
     stats: state.stats,
   });
@@ -284,6 +381,19 @@ function renderStatusPage(_req, res) {
         .join('')
     : '<li style="color:#64748b">Nenhum lead capturado desde a última inicialização.</li>';
 
+  const diagnosticsHtml = state.recentDiagnostics.length
+    ? state.recentDiagnostics
+        .map(
+          (d) =>
+            `<li><code>${escapeHtml(d.at)}</code> — [${escapeHtml(d.type)}] keys=<code>${escapeHtml(
+              d.keys
+            )}</code> → <strong>${escapeHtml(d.reason)}</strong>${
+              d.stub != null ? ` (stub=${escapeHtml(d.stub)})` : ''
+            }</li>`
+        )
+        .join('')
+    : '<li style="color:#64748b">Nenhum evento DM recebido ainda após este deploy.</li>';
+
   const autoRefresh = state.connectionState !== 'connected' ? '<meta http-equiv="refresh" content="5">' : '';
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -296,7 +406,7 @@ function renderStatusPage(_req, res) {
   <title>VT Leads — Conector WhatsApp Azul SDR</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #f8fafc; color: #0f172a; margin: 0; padding: 24px; }
-    .card { max-width: 560px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
+    .card { max-width: 620px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
     .qr { display: block; margin: 20px auto; border: 8px solid #f1f5f9; border-radius: 12px; }
     ul { padding-left: 18px; font-size: 13px; line-height: 1.6; }
     .meta { font-size: 13px; color: #475569; margin-top: 8px; }
@@ -306,17 +416,19 @@ function renderStatusPage(_req, res) {
   <div class="card">
     <h1 style="margin-top:0;font-size:20px;">🤖 VT Leads — Conector Azul SDR</h1>
     <p>Status: ${statusBadge}</p>
-    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong><br/>
+    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong> | Reconexões: <strong>${state.stats.reconnects}</strong><br/>
     Destino CRM: <code>${escapeHtml(VT_LEADS_WEBHOOK_URL)}</code><br/>
-    Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
+    DMs recebidas: <strong>${state.stats.dmEvents}</strong> | Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
     ${
       isWaitingQr
         ? `<p style="text-align:center;font-weight:600;">Abra o WhatsApp no iPhone → Configurações → Dispositivos conectados → Conectar dispositivo:</p><img class="qr" src="${state.qrDataUrl}" alt="QR Code WhatsApp" />`
         : ''
     }
     ${state.lastError ? `<p style="color:#dc2626;font-size:13px;">Último aviso: ${escapeHtml(state.lastError)}</p>` : ''}
-    <h2 style="font-size:15px;margin-top:24px;">Últimos eventos</h2>
+    <h2 style="font-size:15px;margin-top:24px;">Últimos leads processados</h2>
     <ul>${eventsHtml}</ul>
+    <h2 style="font-size:15px;margin-top:20px;">Diagnóstico técnico (últimas DMs recebidas)</h2>
+    <ul>${diagnosticsHtml}</ul>
   </div>
 </body>
 </html>`);

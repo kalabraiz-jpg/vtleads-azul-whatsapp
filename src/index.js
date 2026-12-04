@@ -10,9 +10,13 @@ import makeWASocket, {
 import QRCode from 'qrcode';
 import qrcodeTerminal from 'qrcode-terminal';
 import { rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 import { Writable } from 'node:stream';
+
+const require = createRequire(import.meta.url);
+const BAILEYS_VERSION = require('@whiskeysockets/baileys/package.json').version;
 
 import {
   describeMessageShape,
@@ -49,12 +53,15 @@ const state = {
   lastQrAt: null,
   lastConnectedAt: null,
   lastUpsertAt: null,
+  lastCredsUpdateAt: null,
   user: null,
   lastError: null,
   startedAt: new Date(),
   stats: {
     reconnects: 0,
     dmEvents: 0,
+    rawDmStanzas: 0,
+    statusStanzas: 0,
     receivedCandidates: 0,
     created: 0,
     updated: 0,
@@ -262,6 +269,7 @@ async function startWhatsApp() {
       try {
         activeSock.ev.removeAllListeners();
         activeSock.ws?.removeAllListeners?.('CB:message');
+        activeSock.ws?.removeAllListeners?.('CB:status');
         await activeSock.end?.();
       } catch {}
       activeSock = null;
@@ -299,6 +307,7 @@ async function startWhatsApp() {
 
     sock.ev.on('creds.update', async (update) => {
       try {
+        state.lastCredsUpdateAt = new Date().toISOString();
         const keys = update && typeof update === 'object' ? Object.keys(update) : [];
         if (keys.length > 0) {
           console.log(`[WA creds.update] campos=${keys.join(',')}`);
@@ -309,10 +318,16 @@ async function startWhatsApp() {
       }
     });
 
+    sock.ws?.on('CB:status', () => {
+      state.stats.statusStanzas += 1;
+    });
+
     sock.ws?.on('CB:message', (node) => {
       try {
         const info = inspectRawMessageStanza(node);
-        if (!info || !info.shouldRequestPlaceholder) return;
+        if (!info) return;
+        state.stats.rawDmStanzas += 1;
+        if (!info.shouldRequestPlaceholder) return;
 
         const tagReason =
           info.encType === 'msmsg'
@@ -467,11 +482,13 @@ app.get('/health', (_req, res) => {
   res.json({
     ok: true,
     whatsapp: state.connectionState,
+    baileysVersion: BAILEYS_VERSION,
     user: state.user,
     authStorage: AUTH_STORAGE,
     webhookUrl: VT_LEADS_WEBHOOK_URL,
     lastConnectedAt: state.lastConnectedAt,
     lastUpsertAt: state.lastUpsertAt,
+    lastCredsUpdateAt: state.lastCredsUpdateAt,
     lastError: state.lastError,
     uptimeSeconds: Math.round((Date.now() - state.startedAt.getTime()) / 1000),
     stats: state.stats,
@@ -515,7 +532,9 @@ function renderStatusPage(_req, res) {
     ? state.recentDiagnostics
         .map(
           (d) =>
-            `<li><code>${escapeHtml(d.at)}</code> — [${escapeHtml(d.type)}] keys=<code>${escapeHtml(
+            `<li><code>${escapeHtml(d.at)}</code> — [${escapeHtml(d.type)}]${
+              d.fromMe ? ' [self]' : ''
+            } keys=<code>${escapeHtml(
               d.keys
             )}</code> → <strong>${escapeHtml(d.reason)}</strong>${
               d.stub != null ? ` (stub=${escapeHtml(d.stub)})` : ''
@@ -557,9 +576,9 @@ function renderStatusPage(_req, res) {
   <div class="card">
     <h1 style="margin-top:0;font-size:20px;">🤖 VT Leads — Conector Azul SDR</h1>
     <p>Status: ${statusBadge}</p>
-    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong> | Reconexões: <strong>${state.stats.reconnects}</strong> | PDO Resends: <strong>${state.stats.placeholderRequests}</strong><br/>
+    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong> | Baileys: <strong>v${escapeHtml(BAILEYS_VERSION)}</strong> | Reconexões: <strong>${state.stats.reconnects}</strong> | PDO Resends: <strong>${state.stats.placeholderRequests}</strong><br/>
     Destino CRM: <code>${escapeHtml(VT_LEADS_WEBHOOK_URL)}</code><br/>
-    DMs recebidas: <strong>${state.stats.dmEvents}</strong> | Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
+    DMs recebidas: <strong>${state.stats.dmEvents}</strong> (stanzas DM: <strong>${state.stats.rawDmStanzas}</strong>, status: <strong>${state.stats.statusStanzas}</strong>) | Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
     ${
       isWaitingQr
         ? `<p style="text-align:center;font-weight:600;">Abra o WhatsApp no iPhone → Configurações → Dispositivos conectados → Conectar dispositivo:</p><img class="qr" src="${state.qrDataUrl}" alt="QR Code WhatsApp" />`

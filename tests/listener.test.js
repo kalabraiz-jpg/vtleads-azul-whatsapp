@@ -335,3 +335,44 @@ test('inspectRawMessageStanza identifica msmsg e hosted_unavailable_fanout em DM
     null
   );
 });
+
+test('shouldProcessWaMessage aceita encaminhamento em self-chat LID (ex.: Edson retorno) e Baileys possui handler CB:status', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+
+  const forwardedSelfChatMsg = {
+    key: {
+      remoteJid: '128698762182699@lid',
+      fromMe: true,
+      id: '3EB0FWDEDSON',
+    },
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      extendedTextMessage: {
+        text: `Olá, Vagner! Aqui é a Bruna, da Azul Empreendimentos.
+Um lead que eu te passei voltou a me chamar e precisa de um novo atendimento:
+
+Nome: Edson Irineu Santos Chagas
+Telefone: +55 19 99265-3782
+Empreendimento: Jardim das Flores
+Mensagem dele: (mandou um áudio ou arquivo)`,
+        contextInfo: { isForwarded: true, forwardingScore: 1 },
+      },
+    },
+  };
+
+  const res = shouldProcessWaMessage(forwardedSelfChatMsg, {
+    ownNumber: '5519993599311:47@s.whatsapp.net',
+    ownLid: '128698762182699:47@lid',
+    brunaPhone: '5519992769609',
+    allowSelfChat: true,
+  });
+  assert.equal(res.eligible, true);
+  assert.equal(res.chatId, '128698762182699@lid');
+  assert.match(res.body, /Edson Irineu Santos Chagas/);
+
+  const recvPath = require.resolve('@whiskeysockets/baileys/lib/Socket/messages-recv.js');
+  const recvSource = readFileSync(recvPath, 'utf8');
+  assert.match(recvSource, /ws\.on\(['"]CB:status['"]/);
+});

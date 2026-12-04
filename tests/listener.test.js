@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   extractMessageText,
+  inspectRawMessageStanza,
   isAzulLeadCandidate,
   shouldProcessWaMessage,
 } from '../src/azulDetector.js';
@@ -287,4 +288,50 @@ test('usePostgresAuthState persiste creds, Buffers e signal keys e limpa sessão
 
   await store2.clearSession();
   assert.equal(table.size, 0);
+});
+
+test('isAzulLeadCandidate aceita negrito com asterisco antes dos dois-pontos (*Nome*:)', () => {
+  const msg = `Olá, Vagner! Aqui é a Bruna, da Azul Empreendimentos. Tenho um novo lead pra você:
+
+*Nome*: André
+*Telefone*: +55 19 99832-6967
+*Empreendimento*: Jardim das Flores
+*Resumo*: Quer ver o mapa.`;
+
+  assert.equal(isAzulLeadCandidate(msg), true);
+});
+
+test('inspectRawMessageStanza identifica msmsg e hosted_unavailable_fanout em DMs e ignora grupos/status', () => {
+  const hostedUnavailable = inspectRawMessageStanza({
+    tag: 'message',
+    attrs: { id: 'm-hosted', from: '137289367822404@lid', offline: '1' },
+    content: [{ tag: 'unavailable', attrs: { type: 'hosted_unavailable_fanout' } }],
+  });
+  assert.equal(hostedUnavailable.shouldRequestPlaceholder, true);
+  assert.equal(hostedUnavailable.unavailableType, 'hosted_unavailable_fanout');
+  assert.equal(hostedUnavailable.offline, true);
+
+  const msmsg = inspectRawMessageStanza({
+    tag: 'message',
+    attrs: { id: 'm-msmsg', from: '137289367822404@lid' },
+    content: [{ tag: 'enc', attrs: { type: 'msmsg' } }],
+  });
+  assert.equal(msmsg.shouldRequestPlaceholder, true);
+  assert.equal(msmsg.encType, 'msmsg');
+
+  const normalPkmsg = inspectRawMessageStanza({
+    tag: 'message',
+    attrs: { id: 'm-ok', from: '137289367822404@lid' },
+    content: [{ tag: 'enc', attrs: { type: 'pkmsg' } }],
+  });
+  assert.equal(normalPkmsg.shouldRequestPlaceholder, false);
+
+  assert.equal(
+    inspectRawMessageStanza({
+      tag: 'message',
+      attrs: { id: 'g-1', from: '1203630000@g.us' },
+      content: [{ tag: 'enc', attrs: { type: 'msmsg' } }],
+    }),
+    null
+  );
 });

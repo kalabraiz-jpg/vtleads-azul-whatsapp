@@ -12,7 +12,15 @@ import qrcodeTerminal from 'qrcode-terminal';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 
-import { describeMessageShape, extractMessageText, isAzulLeadCandidate, shouldProcessWaMessage } from './azulDetector.js';
+import { Writable } from 'node:stream';
+
+import {
+  describeMessageShape,
+  extractMessageText,
+  inspectRawMessageStanza,
+  isAzulLeadCandidate,
+  shouldProcessWaMessage,
+} from './azulDetector.js';
 import { CrmClient } from './crmClient.js';
 import { usePostgresAuthState } from './postgresAuthState.js';
 
@@ -29,8 +37,6 @@ const DATABASE_URL = process.env.DATABASE_URL || '';
 const BRUNA_PHONE = process.env.BRUNA_PHONE || '';
 const QR_ACCESS_TOKEN = process.env.QR_ACCESS_TOKEN || '';
 const MAX_MESSAGE_AGE_DAYS = Number(process.env.MAX_MESSAGE_AGE_DAYS || 7);
-
-const logger = pino({ level: process.env.LOG_LEVEL || 'warn' });
 
 const crmClient = new CrmClient({
   webhookUrl: VT_LEADS_WEBHOOK_URL,
@@ -54,9 +60,11 @@ const state = {
     updated: 0,
     unchanged: 0,
     errors: 0,
+    placeholderRequests: 0,
   },
   recentEvents: [],
   recentDiagnostics: [],
+  recentDisconnects: [],
 };
 
 function pushBounded(arr, item, limit = 15) {
@@ -66,6 +74,46 @@ function pushBounded(arr, item, limit = 15) {
   });
   if (arr.length > limit) arr.pop();
 }
+
+function maskJid(jid) {
+  const s = String(jid || '');
+  const atIdx = s.indexOf('@');
+  if (atIdx <= 4) return s;
+  const user = s.slice(0, atIdx);
+  const server = s.slice(atIdx);
+  return `${user.slice(0, 4)}***${user.slice(-4)}${server}`;
+}
+
+const logStream = new Writable({
+  write(chunk, encoding, callback) {
+    process.stdout.write(chunk, encoding);
+    try {
+      const line = chunk.toString('utf8').trim();
+      if (line.startsWith('{')) {
+        const parsed = JSON.parse(line);
+        const msgText = String(parsed.msg || '');
+        if (
+          /decrypt|pre-key|stream errored|connection failure|placeholder|retry/i.test(msgText) ||
+          parsed.level >= 50
+        ) {
+          const errDetail = parsed.err?.message || parsed.error?.message || '';
+          pushBounded(state.recentDiagnostics, {
+            type: 'baileys_log',
+            fromMe: false,
+            keys: maskJid(parsed.key?.remoteJid || parsed.from || parsed.author || '-'),
+            stub: parsed.messageType || null,
+            reason: errDetail ? `${msgText}: ${errDetail}` : msgText,
+          });
+        }
+      }
+    } catch {
+      // ignora linha não-JSON
+    }
+    callback();
+  },
+});
+
+const logger = pino({ level: process.env.LOG_LEVEL || 'warn' }, logStream);
 
 function escapeHtml(str) {
   return String(str || '')
@@ -101,6 +149,16 @@ let reconnectTimer = null;
 let isStarting = false;
 let cachedWaVersion = null;
 let lastStateChangeMs = Date.now();
+const requestedPlaceholders = new Set();
+
+function rememberPlaceholderId(id) {
+  if (!id) return;
+  requestedPlaceholders.add(id);
+  if (requestedPlaceholders.size > 500) {
+    const oldest = requestedPlaceholders.values().next().value;
+    requestedPlaceholders.delete(oldest);
+  }
+}
 
 function scheduleReconnect(delayMs) {
   clearTimeout(reconnectTimer);
@@ -113,15 +171,12 @@ function scheduleReconnect(delayMs) {
   }, delayMs);
 }
 
-async function handleIncomingMessage(msg, upsertType) {
+async function handleIncomingMessage(msg, upsertType, { skipNonEligibleDiag = false } = {}) {
   if (!msg?.key?.remoteJid) return;
   const chatId = msg.key.remoteJid;
   if (chatId === 'status@broadcast' || chatId.includes('broadcast') || chatId.endsWith('@g.us')) {
     return;
   }
-
-  state.lastUpsertAt = new Date().toISOString();
-  state.stats.dmEvents += 1;
 
   const ownNumber = activeSock?.user?.id || authStore?.state?.creds?.me?.id || '';
   const ownLid = activeSock?.user?.lid || authStore?.state?.creds?.me?.lid || '';
@@ -134,21 +189,29 @@ async function handleIncomingMessage(msg, upsertType) {
     maxMessageAgeDays: MAX_MESSAGE_AGE_DAYS,
   });
 
+  if (!skipNonEligibleDiag || check.eligible) {
+    state.lastUpsertAt = new Date().toISOString();
+    state.stats.dmEvents += 1;
+  }
+
   const shape = describeMessageShape(msg);
 
   if (!check.eligible) {
+    if (skipNonEligibleDiag) return;
+
     const isForwardedAzulFromMe =
       check.reason === 'from_me' && isAzulLeadCandidate(extractMessageText(msg));
     if (check.reason !== 'from_me' || isForwardedAzulFromMe) {
       const diagReason = isForwardedAzulFromMe ? 'from_me_nao_self_chat' : check.reason;
+      const stubDetail = shape.stubParams?.length ? ` [${shape.stubParams.join(', ')}]` : '';
       console.log(
-        `[WA DM ignorada] type=${upsertType} reason=${diagReason} keys=${shape.keys.join(',') || 'none'} stub=${shape.stubType ?? '-'}`
+        `[WA DM ignorada] type=${upsertType} reason=${diagReason} keys=${shape.keys.join(',') || 'none'} stub=${shape.stubType ?? '-'}${stubDetail}`
       );
       pushBounded(state.recentDiagnostics, {
         type: upsertType,
         fromMe: Boolean(msg.key.fromMe),
         keys: shape.keys.join(', ') || 'sem_conteudo',
-        stub: shape.stubType,
+        stub: shape.stubType != null ? `${shape.stubType}${stubDetail}` : null,
         reason: diagReason,
       });
     }
@@ -198,7 +261,8 @@ async function startWhatsApp() {
     if (activeSock) {
       try {
         activeSock.ev.removeAllListeners();
-        activeSock.ws?.close?.();
+        activeSock.ws?.removeAllListeners?.('CB:message');
+        await activeSock.end?.();
       } catch {}
       activeSock = null;
     }
@@ -227,16 +291,64 @@ async function startWhatsApp() {
       browser: ['VTLeads Listener', 'Chrome', '120.0'],
       syncFullHistory: false,
       markOnlineOnConnect: false,
-      getMessage: async () => ({ conversation: '' }),
+      keepAliveIntervalMs: 20000,
+      getMessage: async () => undefined,
     });
 
     activeSock = sock;
 
-    sock.ev.on('creds.update', async () => {
+    sock.ev.on('creds.update', async (update) => {
       try {
+        const keys = update && typeof update === 'object' ? Object.keys(update) : [];
+        if (keys.length > 0) {
+          console.log(`[WA creds.update] campos=${keys.join(',')}`);
+        }
         await authStore.saveCreds();
       } catch (err) {
         console.error('Erro ao salvar creds do WhatsApp:', err.message);
+      }
+    });
+
+    sock.ws?.on('CB:message', (node) => {
+      try {
+        const info = inspectRawMessageStanza(node);
+        if (!info || !info.shouldRequestPlaceholder) return;
+
+        const tagReason =
+          info.encType === 'msmsg'
+            ? 'raw_msmsg'
+            : `raw_unavailable:${info.unavailableType || 'unknown'}`;
+        console.warn(
+          `[WA stanza ignorável] id=${info.id} from=${maskJid(info.from)} reason=${tagReason} offline=${info.offline}`
+        );
+        pushBounded(state.recentDiagnostics, {
+          type: info.offline ? 'raw_append' : 'raw_notify',
+          fromMe: false,
+          keys: maskJid(info.from),
+          stub: info.encType || info.unavailableType,
+          reason: tagReason,
+        });
+
+        if (
+          info.id &&
+          !requestedPlaceholders.has(info.id) &&
+          typeof sock.requestPlaceholderResend === 'function'
+        ) {
+          rememberPlaceholderId(info.id);
+          state.stats.placeholderRequests += 1;
+          sock
+            .requestPlaceholderResend({
+              remoteJid: info.from,
+              fromMe: false,
+              id: info.id,
+              ...(info.participant ? { participant: info.participant } : {}),
+            })
+            .catch((err) => {
+              console.warn('Falha ao solicitar placeholder resend manual:', err.message);
+            });
+        }
+      } catch (err) {
+        console.warn('Erro ao inspecionar CB:message:', err.message);
       }
     });
 
@@ -280,6 +392,10 @@ async function startWhatsApp() {
         lastStateChangeMs = Date.now();
         state.stats.reconnects += 1;
         state.lastError = lastDisconnect?.error?.message || `code ${statusCode || 'unknown'}`;
+        pushBounded(state.recentDisconnects, {
+          code: statusCode ?? '?',
+          reason: state.lastError,
+        });
 
         if (statusCode === DisconnectReason.loggedOut) {
           console.warn('⚠️ Sessão desconectada pelo celular (loggedOut). Limpando sessão para gerar novo QR Code...');
@@ -311,6 +427,15 @@ async function startWhatsApp() {
         if (item?.update?.message) {
           await handleIncomingMessage({ key: item.key, message: item.update.message }, 'update');
         }
+      }
+    });
+
+    sock.ev.on('messaging-history.set', async ({ messages, syncType }) => {
+      if (!Array.isArray(messages) || messages.length === 0) return;
+      for (const msg of messages) {
+        await handleIncomingMessage(msg, `history_${syncType ?? 'sync'}`, {
+          skipNonEligibleDiag: true,
+        });
       }
     });
   } catch (err) {
@@ -350,6 +475,7 @@ app.get('/health', (_req, res) => {
     lastError: state.lastError,
     uptimeSeconds: Math.round((Date.now() - state.startedAt.getTime()) / 1000),
     stats: state.stats,
+    recentDisconnects: state.recentDisconnects,
   });
 });
 
@@ -398,6 +524,17 @@ function renderStatusPage(_req, res) {
         .join('')
     : '<li style="color:#64748b">Nenhum evento DM recebido ainda após este deploy.</li>';
 
+  const disconnectsHtml = state.recentDisconnects.length
+    ? state.recentDisconnects
+        .map(
+          (dc) =>
+            `<li><code>${escapeHtml(dc.at)}</code> — código <strong>${escapeHtml(dc.code)}</strong>: ${escapeHtml(
+              dc.reason
+            )}</li>`
+        )
+        .join('')
+    : '<li style="color:#64748b">Nenhuma desconexão registrada desde o boot.</li>';
+
   const autoRefresh = state.connectionState !== 'connected' ? '<meta http-equiv="refresh" content="5">' : '';
 
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -420,7 +557,7 @@ function renderStatusPage(_req, res) {
   <div class="card">
     <h1 style="margin-top:0;font-size:20px;">🤖 VT Leads — Conector Azul SDR</h1>
     <p>Status: ${statusBadge}</p>
-    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong> | Reconexões: <strong>${state.stats.reconnects}</strong><br/>
+    <p class="meta">Armazenamento da sessão: <strong>${escapeHtml(AUTH_STORAGE)}</strong> | Reconexões: <strong>${state.stats.reconnects}</strong> | PDO Resends: <strong>${state.stats.placeholderRequests}</strong><br/>
     Destino CRM: <code>${escapeHtml(VT_LEADS_WEBHOOK_URL)}</code><br/>
     DMs recebidas: <strong>${state.stats.dmEvents}</strong> | Criados: <strong>${state.stats.created}</strong> | Atualizados: <strong>${state.stats.updated}</strong> | Ignorados/dup: <strong>${state.stats.unchanged}</strong> | Erros: <strong>${state.stats.errors}</strong></p>
     ${
@@ -433,6 +570,8 @@ function renderStatusPage(_req, res) {
     <ul>${eventsHtml}</ul>
     <h2 style="font-size:15px;margin-top:20px;">Diagnóstico técnico (últimas DMs recebidas)</h2>
     <ul>${diagnosticsHtml}</ul>
+    <h2 style="font-size:15px;margin-top:20px;">Histórico de desconexões</h2>
+    <ul>${disconnectsHtml}</ul>
   </div>
 </body>
 </html>`);

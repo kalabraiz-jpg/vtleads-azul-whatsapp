@@ -121,17 +121,51 @@ export function isAzulLeadCandidate(rawText) {
   const clean = stripInvisibleChars(rawText).trim();
   if (!clean) return false;
 
-  const hasName = /(?:^|\n)\*?Nome:\*?\s*\S+/i.test(clean);
-  const phoneMatch = clean.match(/(?:^|\n)\*?Telefone:\*?\s*(.+)/i);
+  const hasName = /(?:^|\n)\*?Nome\*?:\*?\s*\S+/i.test(clean);
+  const phoneMatch = clean.match(/(?:^|\n)\*?Telefone\*?:\*?\s*(.+)/i);
   const phoneDigits = phoneMatch ? phoneMatch[1].replace(/\D/g, '') : '';
   if (!hasName || phoneDigits.length < 8) return false;
 
   const hasAzulSignature =
-    /bruna|azul empreendimentos|\*?Empreendimento:\*?|\*?Resumo:\*?|\*?Mensagem del[ea]:\*?/i.test(
+    /bruna|azul empreendimentos|\*?Empreendimento\*?:\*?|\*?Resumo\*?:\*?|\*?Mensagem del[ea]\*?:/i.test(
       clean
     );
 
   return hasAzulSignature;
+}
+
+/**
+ * Inspeciona uma stanza XML/binária bruta `CB:message` do Baileys (sem conteúdo descriptografado)
+ * para identificar mensagens descartadas antes de `messages.upsert` (ex.: `msmsg` ou `hosted_unavailable_fanout`).
+ */
+export function inspectRawMessageStanza(node) {
+  const attrs = node?.attrs || {};
+  const from = String(attrs.from || '');
+  if (!from || from === 'status@broadcast' || from.includes('broadcast') || from.endsWith('@g.us')) {
+    return null;
+  }
+
+  const children = Array.isArray(node?.content) ? node.content : [];
+  const encNode = children.find((c) => c?.tag === 'enc');
+  const unavailableNode = children.find((c) => c?.tag === 'unavailable');
+
+  const encType = encNode?.attrs?.type || null;
+  const unavailableType = unavailableNode?.attrs?.type || null;
+  const shouldRequestPlaceholder =
+    unavailableType === 'hosted_unavailable_fanout' ||
+    unavailableType === 'bot_unavailable_fanout' ||
+    encType === 'msmsg';
+
+  return {
+    id: attrs.id || '',
+    from,
+    participant: attrs.participant || undefined,
+    offline: Boolean(attrs.offline),
+    encType,
+    unavailableType,
+    hasUnavailable: Boolean(unavailableNode),
+    shouldRequestPlaceholder,
+  };
 }
 
 function jidUserPart(jid) {

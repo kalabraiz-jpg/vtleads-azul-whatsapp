@@ -25,12 +25,19 @@ import {
   isAzulLeadCandidate,
   shouldProcessWaMessage,
 } from './azulDetector.js';
+import {
+  buildKnownPhoneIndex,
+  evaluateConversationMessage,
+  prepareHistoryConversationEvents,
+} from './conversationClassifier.js';
 import { CrmClient } from './crmClient.js';
 import { usePostgresAuthState } from './postgresAuthState.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const VT_LEADS_WEBHOOK_URL =
   process.env.VT_LEADS_WEBHOOK_URL || 'https://backend-mu-opal-62.vercel.app/api/webhooks/azul-sdr';
+const VT_LEADS_EVENTS_WEBHOOK_URL = process.env.VT_LEADS_EVENTS_WEBHOOK_URL || '';
+const VT_LEADS_KNOWN_PHONES_URL = process.env.VT_LEADS_KNOWN_PHONES_URL || '';
 const AZUL_WEBHOOK_SECRET = process.env.AZUL_WEBHOOK_SECRET || '';
 const AUTH_STORAGE = (
   process.env.AUTH_STORAGE || (process.env.DATABASE_URL ? 'postgres' : 'file')
@@ -41,9 +48,13 @@ const DATABASE_URL = process.env.DATABASE_URL || '';
 const BRUNA_PHONE = process.env.BRUNA_PHONE || '';
 const QR_ACCESS_TOKEN = process.env.QR_ACCESS_TOKEN || '';
 const MAX_MESSAGE_AGE_DAYS = Number(process.env.MAX_MESSAGE_AGE_DAYS || 7);
+const KNOWN_PHONES_TTL_MS = Math.max(10000, Number(process.env.KNOWN_PHONES_TTL_MS || 60000));
+const HISTORY_EVENT_BATCH_SIZE = Math.max(1, Math.min(100, Number(process.env.HISTORY_EVENT_BATCH_SIZE || 25)));
 
 const crmClient = new CrmClient({
   webhookUrl: VT_LEADS_WEBHOOK_URL,
+  eventsWebhookUrl: VT_LEADS_EVENTS_WEBHOOK_URL,
+  knownPhonesUrl: VT_LEADS_KNOWN_PHONES_URL,
   webhookSecret: AZUL_WEBHOOK_SECRET,
 });
 
@@ -68,6 +79,12 @@ const state = {
     unchanged: 0,
     errors: 0,
     placeholderRequests: 0,
+    knownPhonesCount: 0,
+    conversationEventsSent: 0,
+    conversationDeduped: 0,
+    conversationErrors: 0,
+    historyBatchesSent: 0,
+    historyEventsSent: 0,
   },
   recentEvents: [],
   recentDiagnostics: [],
@@ -178,6 +195,152 @@ function scheduleReconnect(delayMs) {
   }, delayMs);
 }
 
+let knownPhoneCache = {
+  index: buildKnownPhoneIndex([]),
+  fetchedAtMs: 0,
+  inFlight: null,
+};
+
+function maskPhoneLabel(phone) {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length < 8) return '***';
+  return `(${digits.slice(0, 2)}) ****-${digits.slice(-4)}`;
+}
+
+async function ensureKnownPhoneIndex(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && knownPhoneCache.fetchedAtMs > 0 && now - knownPhoneCache.fetchedAtMs < KNOWN_PHONES_TTL_MS) {
+    return knownPhoneCache.index;
+  }
+  if (knownPhoneCache.inFlight) {
+    return knownPhoneCache.inFlight;
+  }
+
+  knownPhoneCache.inFlight = (async () => {
+    try {
+      const data = await crmClient.fetchKnownPhones();
+      const index = buildKnownPhoneIndex(Array.isArray(data?.phones) ? data.phones : []);
+      knownPhoneCache.index = index;
+      knownPhoneCache.fetchedAtMs = Date.now();
+      state.stats.knownPhonesCount = index.size;
+      return index;
+    } catch (err) {
+      console.warn('⚠️ Falha ao atualizar cache de telefones conhecidos:', err.message);
+      return knownPhoneCache.index;
+    } finally {
+      knownPhoneCache.inFlight = null;
+    }
+  })();
+
+  return knownPhoneCache.inFlight;
+}
+
+async function resolveLidToPnJid(lidJid) {
+  if (!lidJid) return null;
+  try {
+    return (await activeSock?.signalRepository?.lidMapping?.getPNForLID?.(lidJid)) || null;
+  } catch {
+    return null;
+  }
+}
+
+let historySyncChain = Promise.resolve();
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function processHistorySyncMessages(messages, syncType) {
+  if (!Array.isArray(messages) || messages.length === 0) return;
+
+  const ownNumber = activeSock?.user?.id || authStore?.state?.creds?.me?.id || '';
+  const ownLid = activeSock?.user?.lid || authStore?.state?.creds?.me?.lid || '';
+  const knownPhoneIndex = await ensureKnownPhoneIndex(true);
+  if (!knownPhoneIndex || knownPhoneIndex.size === 0) {
+    return;
+  }
+
+  const prepared = await prepareHistoryConversationEvents(messages, {
+    ownNumber,
+    ownLid,
+    brunaPhone: BRUNA_PHONE,
+    knownPhoneIndex,
+    resolveLidFn: resolveLidToPnJid,
+    batchSize: HISTORY_EVENT_BATCH_SIZE,
+  });
+
+  if (prepared.batches.length === 0) return;
+
+  console.log(
+    `📚 Histórico WA [${syncType ?? 'sync'}]: ${prepared.totalEvents} evento(s) em ${prepared.conversationsCount} conversa(s) conhecida(s), enviando em ${prepared.batches.length} lote(s) (mais recentes primeiro)...`
+  );
+
+  for (const batch of prepared.batches) {
+    try {
+      const res = await crmClient.sendConversationEventsBatch(batch);
+      state.stats.historyBatchesSent += 1;
+      state.stats.historyEventsSent += Number(res?.createdCount || 0);
+      state.stats.conversationDeduped += Number(res?.dedupedCount || 0);
+    } catch (err) {
+      state.stats.conversationErrors += 1;
+      state.lastError = err.message;
+      console.error('❌ Erro ao enviar lote de histórico WhatsApp para VT Leads:', err.message);
+    }
+    await sleepMs(100);
+  }
+}
+
+async function handleConversationMonitoring(msg, upsertType, { ownNumber, ownLid, shape }) {
+  const knownPhoneIndex = await ensureKnownPhoneIndex(false);
+  const evaluation = await evaluateConversationMessage(msg, {
+    ownNumber,
+    ownLid,
+    brunaPhone: BRUNA_PHONE,
+    maxMessageAgeDays: 0,
+    knownPhoneIndex,
+    resolveLidFn: resolveLidToPnJid,
+  });
+
+  if (!evaluation.eligible) {
+    return evaluation;
+  }
+
+  const { payload } = evaluation;
+  try {
+    const result = await crmClient.sendConversationEvent(payload);
+    const resultAction = result?.action || 'ok';
+    if (resultAction === 'deduped_local' || String(resultAction).startsWith('deduped')) {
+      state.stats.conversationDeduped += 1;
+    } else {
+      state.stats.conversationEventsSent += 1;
+    }
+
+    const maskedPhone = maskPhoneLabel(payload.phone);
+    console.log(
+      `💬 Evento WA [${payload.direction}] ${payload.eventType} (${maskedPhone}) -> ${resultAction}`
+    );
+    pushBounded(state.recentEvents, {
+      action: `wa:${payload.eventType}`,
+      name: maskedPhone,
+      project: payload.direction,
+      detail: resultAction === 'deduped_local' ? '' : resultAction,
+    });
+    pushBounded(state.recentDiagnostics, {
+      type: upsertType,
+      fromMe: Boolean(msg.key.fromMe),
+      keys: shape.keys.join(', ') || 'text',
+      stub: shape.stubType,
+      reason: `wa_evento:${payload.eventType}:${resultAction}`,
+    });
+  } catch (err) {
+    state.stats.conversationErrors += 1;
+    state.lastError = err.message;
+    console.error('❌ Erro ao enviar evento de conversa para VT Leads:', err.message);
+  }
+
+  return evaluation;
+}
+
 async function handleIncomingMessage(msg, upsertType, { skipNonEligibleDiag = false } = {}) {
   if (!msg?.key?.remoteJid) return;
   const chatId = msg.key.remoteJid;
@@ -205,6 +368,17 @@ async function handleIncomingMessage(msg, upsertType, { skipNonEligibleDiag = fa
 
   if (!check.eligible) {
     if (skipNonEligibleDiag) return;
+
+    if (!['too_old', 'broadcast', 'group_chat', 'empty_message'].includes(check.reason)) {
+      const convResult = await handleConversationMonitoring(msg, upsertType, {
+        ownNumber,
+        ownLid,
+        shape,
+      });
+      if (convResult?.eligible) {
+        return;
+      }
+    }
 
     const isForwardedAzulFromMe =
       check.reason === 'from_me' && isAzulLeadCandidate(extractMessageText(msg));
@@ -237,9 +411,14 @@ async function handleIncomingMessage(msg, upsertType, { skipNonEligibleDiag = fa
     });
 
     const action = result?.action || 'ok';
-    if (action === 'created') state.stats.created += 1;
-    else if (action === 'updated') state.stats.updated += 1;
-    else if (action === 'unchanged' || action === 'deduped_local') state.stats.unchanged += 1;
+    if (action === 'created') {
+      state.stats.created += 1;
+      ensureKnownPhoneIndex(true).catch(() => {});
+    } else if (action === 'updated') {
+      state.stats.updated += 1;
+    } else if (action === 'unchanged' || action === 'deduped_local') {
+      state.stats.unchanged += 1;
+    }
 
     const leadName = result?.lead?.name || check.senderName;
     const leadProject = result?.lead?.project || '-';
@@ -398,7 +577,8 @@ async function startWhatsApp() {
           lid: sock.user?.lid || authStore?.state?.creds?.me?.lid || null,
           name: sock.user?.name || null,
         };
-        console.log(`✅ WhatsApp conectado (somente leitura Bruna IA SDR)! Usuário: ${sock.user?.id || 'desconhecido'}`);
+        console.log(`✅ WhatsApp conectado (somente leitura: Bruna IA SDR + Follow-up)! Usuário: ${sock.user?.id || 'desconhecido'}`);
+        ensureKnownPhoneIndex(true).catch(() => {});
       }
 
       if (connection === 'close') {
@@ -452,6 +632,12 @@ async function startWhatsApp() {
           skipNonEligibleDiag: true,
         });
       }
+      historySyncChain = historySyncChain
+        .then(() => processHistorySyncMessages(messages, syncType))
+        .catch((err) => {
+          state.stats.conversationErrors += 1;
+          console.error('❌ Falha na fila de histórico WhatsApp:', err.message);
+        });
     });
   } catch (err) {
     console.error('❌ Erro ao iniciar conexão WhatsApp:', err.message);
@@ -510,7 +696,7 @@ function renderStatusPage(_req, res) {
   const isWaitingQr = state.connectionState === 'qr_required' && state.qrDataUrl;
   const statusBadge =
     state.connectionState === 'connected'
-      ? '<span style="color:#059669;font-weight:700;">✅ Conectado (monitorando Bruna IA SDR)</span>'
+      ? '<span style="color:#059669;font-weight:700;">✅ Conectado (somente leitura: Bruna IA SDR + Follow-up)</span>'
       : isWaitingQr
         ? '<span style="color:#d97706;font-weight:700;">📱 Aguardando leitura do QR Code</span>'
         : `<span style="color:#475569;font-weight:700;">⏳ ${escapeHtml(state.connectionState)}</span>`;
